@@ -3940,22 +3940,20 @@ function laskuhari_parse_invoice_rows(
 
     if( abs( $rounding_error ) > LASKUHARI_FLOAT_EPSILON ) {
         Logger::enabled( "notice" ) && Logger::log( sprintf(
-            "Laskuhari: Adding rounding row for order %d (%.2f / %.2f)",
+            "Laskuhari: Adding rounding for order %d (%.2f / %.2f)",
             $order->get_id(),
             $loppusumma,
             $laskettu_summa
         ), "notice" );
 
-        $laskurivit[] = laskuhari_invoice_row( "rounding", null, $order->get_id(), [
-            "nimike"        => "Pyöristys",
-            "maara"         => 1,
-            "veroton"       => $rounding_error,
-            "alv"           => 0,
-            "verollinen"    => $rounding_error,
-            "ale"           => 0,
-            "yhtveroton"    => $rounding_error,
-            "yhtverollinen" => $rounding_error
-        ] );
+        $rounding_percent = $rounding_error / $laskettu_summa;
+
+        foreach( $laskurivit as &$laskurivi ) {
+            $laskurivi["veroton"] += $laskurivi["veroton"] * $rounding_percent;
+            $laskurivi["verollinen"] += $laskurivi["verollinen"] * $rounding_percent;
+            $laskurivi["yhtveroton"] += $laskurivi["yhtveroton"] * $rounding_percent;
+            $laskurivi["yhtverollinen"] += $laskurivi["yhtverollinen"] * $rounding_percent;
+        }
     }
 
     return $laskurivit;
