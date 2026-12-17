@@ -88,6 +88,8 @@ exports.check_invoice_row_amounts = async function( page, order_id, correct_rows
             expect( Math.round( rows[i][key] * 100 ) / 100 ).toBe( correct_rows[i][key] );
         }
     }
+
+    expect( rows.length ).toBe( correct_rows.length );
 }
 
 exports.logout = async function( page ) {
