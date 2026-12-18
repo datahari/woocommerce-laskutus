@@ -3580,6 +3580,16 @@ function laskuhari_get_invoicing_address( $order ) {
 }
 
 /**
+ * Check if two numbers have the same sign
+ *
+ * @param int|float $a
+ * @param int|float $b
+ */
+function laskuhari_is_same_sign( $a, $b ): bool {
+    return ( $a <=> 0 ) === ( $b <=> 0 );
+}
+
+/**
  * Parse invoice rows from WC_Order
  *
  * @param WC_Order $order The order whose rows to convert into invoice rows
@@ -3923,13 +3933,32 @@ function laskuhari_parse_invoice_rows(
             $laskettu_summa
         ), "notice" );
 
-        $rounding_percent = $rounding_error / $laskettu_summa;
+        $rounding_base = 0;
+
+        foreach( $laskurivit as $laskurivi ) {
+            if( laskuhari_is_same_sign( $loppusumma, $laskurivi["yhtverollinen"] ) ) {
+                $rounding_base += $laskurivi["yhtverollinen"];
+            }
+        }
+
+        if( $rounding_base == 0 ) {
+            throw new RoundingErrorException( sprintf(
+                "Pyöristysvirhettä ei pystytty korjaamaan (%s - %s = %s)! Laskua ei luotu",
+                $loppusumma,
+                $laskettu_summa,
+                round( $rounding_error, 2 )
+            ) );
+        }
+
+        $rounding_percent = $rounding_error / $rounding_base;
 
         foreach( $laskurivit as &$laskurivi ) {
-            $laskurivi["veroton"] += $laskurivi["veroton"] * $rounding_percent;
-            $laskurivi["verollinen"] += $laskurivi["verollinen"] * $rounding_percent;
-            $laskurivi["yhtveroton"] += $laskurivi["yhtveroton"] * $rounding_percent;
-            $laskurivi["yhtverollinen"] += $laskurivi["yhtverollinen"] * $rounding_percent;
+            if( laskuhari_is_same_sign( $loppusumma, $laskurivi["yhtverollinen"] ) ) {
+                $laskurivi["veroton"] += $laskurivi["veroton"] * $rounding_percent;
+                $laskurivi["verollinen"] += $laskurivi["verollinen"] * $rounding_percent;
+                $laskurivi["yhtveroton"] += $laskurivi["yhtveroton"] * $rounding_percent;
+                $laskurivi["yhtverollinen"] += $laskurivi["yhtverollinen"] * $rounding_percent;
+            }
         }
     }
 
