@@ -3921,7 +3921,7 @@ function laskuhari_parse_invoice_rows(
         if( ! laskuhari_is_common_vat_rate( $laskutuslisa_alv ) ) {
             $incorrect_vat = number_format( NumberUtil::round( $laskutuslisa_alv, 2 ), 2, "," );
 
-            return throw new InvalidVATException(
+            throw new InvalidVATException(
                 sprintf( __( "Laskutuslisän ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat )
             );
         }
