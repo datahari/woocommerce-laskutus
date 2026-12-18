@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A rounding row is no longer added to the invoice in case of rounding errors. The rounding error is instead spread across the invoice rows. Maximum allowed rounding error is still 0,05 EUR.
+- Raised minimum PHP version requirement to 7.4
 
 ## [1.19.0] 2026-11-30
 
