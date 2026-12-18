@@ -2271,6 +2271,10 @@ function laskuhari_actions() {
     if( isset( $_GET['laskuhari_action'] ) && $_GET['laskuhari_action'] === "get_amount_data" ) {
         $order = laskuhari_get_wc_order( $order_id, __FUNCTION__ );
         $data = $order ? laskuhari_get_invoice_amount( $order ) : false;
+
+        if( $data ) {
+            $data["order_total"] = NumberUtil::round( $order->get_total( "edit" ), 2 );
+        }
         ?>
         <pre><?php echo json_encode( $data, JSON_PRETTY_PRINT ); ?></pre>
         <?php

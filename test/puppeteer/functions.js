@@ -71,6 +71,7 @@ exports.check_invoice_amounts = async function( page, order_id, excl_tax, tax, i
     expect( data.veroton ).toBe( excl_tax );
     expect( data.alv ).toBe( tax );
     expect( data.verollinen ).toBe( incl_tax );
+    expect( data.order_total ).toBe( incl_tax );
 }
 
 exports.check_invoice_row_amounts = async function( page, order_id, correct_rows ) {
