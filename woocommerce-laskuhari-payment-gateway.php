@@ -3598,7 +3598,7 @@ function laskuhari_parse_invoice_rows(
     WC_Gateway_Laskuhari $gw,
     int $row_rounding_decimals,
     float $max_rounding_error,
-    string $send_method,
+    string $send_method
 ): array {
     $coupon_codes = $order->get_coupon_codes();
 
