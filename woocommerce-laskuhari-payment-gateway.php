@@ -3934,7 +3934,7 @@ function laskuhari_parse_invoice_rows(
             "Pyöristysvirhe liian suuri (%s - %s = %s)! Laskua ei luotu",
             $loppusumma,
             $laskettu_summa,
-            round( $rounding_error, 2 ),
+            round( $rounding_error, 2 )
         ) );
     }
 
