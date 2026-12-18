@@ -3904,29 +3904,6 @@ function laskuhari_parse_invoice_rows(
         }
     }
 
-    // Add an invoice surcharge row if needed. Don't add an invoicing surcharge
-    // if the order is paid by another method and the invoice is only a receipt
-    if( $add_surcharge && ! laskuhari_order_is_paid_by_other_method( $order ) ) {
-        $laskurivit[] = laskuhari_invoice_row( "invoicing_fee", null, $order->get_id(), [
-            "nimike"        => "Laskutuslisä",
-            "maara"         => 1,
-            "veroton"       => $laskutuslisa_veroton,
-            "alv"           => $laskutuslisa_alv,
-            "verollinen"    => $laskutuslisa_verollinen,
-            "ale"           => 0,
-            "yhtveroton"    => $laskutuslisa_veroton,
-            "yhtverollinen" => $laskutuslisa_verollinen
-        ] );
-
-        if( ! laskuhari_is_common_vat_rate( $laskutuslisa_alv ) ) {
-            $incorrect_vat = number_format( NumberUtil::round( $laskutuslisa_alv, 2 ), 2, "," );
-
-            throw new InvalidVATException(
-                sprintf( __( "Laskutuslisän ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat )
-            );
-        }
-    }
-
     $rounding_error = $loppusumma - $laskettu_summa;
 
     if( abs( $rounding_error ) > $max_rounding_error ) {
@@ -3953,6 +3930,29 @@ function laskuhari_parse_invoice_rows(
             $laskurivi["verollinen"] += $laskurivi["verollinen"] * $rounding_percent;
             $laskurivi["yhtveroton"] += $laskurivi["yhtveroton"] * $rounding_percent;
             $laskurivi["yhtverollinen"] += $laskurivi["yhtverollinen"] * $rounding_percent;
+        }
+    }
+
+    // Add an invoice surcharge row if needed. Don't add an invoicing surcharge
+    // if the order is paid by another method and the invoice is only a receipt
+    if( $add_surcharge && ! laskuhari_order_is_paid_by_other_method( $order ) ) {
+        $laskurivit[] = laskuhari_invoice_row( "invoicing_fee", null, $order->get_id(), [
+            "nimike"        => "Laskutuslisä",
+            "maara"         => 1,
+            "veroton"       => $laskutuslisa_veroton,
+            "alv"           => $laskutuslisa_alv,
+            "verollinen"    => $laskutuslisa_verollinen,
+            "ale"           => 0,
+            "yhtveroton"    => $laskutuslisa_veroton,
+            "yhtverollinen" => $laskutuslisa_verollinen
+        ] );
+
+        if( ! laskuhari_is_common_vat_rate( $laskutuslisa_alv ) ) {
+            $incorrect_vat = number_format( NumberUtil::round( $laskutuslisa_alv, 2 ), 2, "," );
+
+            throw new InvalidVATException(
+                sprintf( __( "Laskutuslisän ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat )
+            );
         }
     }
 
