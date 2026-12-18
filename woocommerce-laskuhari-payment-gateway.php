@@ -3717,7 +3717,7 @@ function laskuhari_parse_invoice_rows(
             $yht_veroton = $subtotal;
 
             if( $yht_veroton != 0 ) {
-                $alv = NumberUtil::round( $subtotal_tax_rounded / $yht_veroton * 100, 2 );
+                $alv = NumberUtil::round( $subtotal_tax_4dp / $yht_veroton * 100, 2 );
             } else {
                 $alv = 0;
             }
@@ -3726,7 +3726,7 @@ function laskuhari_parse_invoice_rows(
             $yht_veroton = $total;
 
             if( $yht_veroton != 0 ) {
-                $alv = NumberUtil::round( $total_tax_rounded / $yht_veroton * 100, 2 );
+                $alv = NumberUtil::round( $total_tax_4dp / $yht_veroton * 100, 2 );
             } else {
                 $alv = 0;
             }
