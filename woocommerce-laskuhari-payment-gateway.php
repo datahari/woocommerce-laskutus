@@ -3,7 +3,7 @@
 Plugin Name: Laskuhari for WooCommerce
 Plugin URI: https://www.laskuhari.fi/woocommerce-laskutus
 Description: Lisää automaattilaskutuksen maksutavaksi WooCommerce-verkkokauppaan sekä mahdollistaa tilausten manuaalisen laskuttamisen
-Version: 1.19.0
+Version: 1.20.0
 Author: Datahari Solutions
 Author URI: https://www.datahari.fi
 License: GPLv2
@@ -19,7 +19,9 @@ use Laskuhari\Laskuhari_Invoicing_Details_Endpoint;
 use Laskuhari\Exception\Finvoice\FinvoiceException;
 use Laskuhari\Laskuhari_Export_Products_REST_API;
 use Automattic\WooCommerce\Utilities\NumberUtil;
+use Laskuhari\Exception\RoundingErrorException;
 use Laskuhari\Blocks\Laskuhari_Block_Checkout;
+use Laskuhari\Exception\InvalidVATException;
 use Laskuhari\Laskuhari_My_Account_Orders;
 use Laskuhari\Finvoice\FinvoiceValidator;
 use Laskuhari\Laskuhari_Plugin_Updater;
@@ -34,6 +36,8 @@ use Laskuhari\Logger;
 defined( 'ABSPATH' ) || exit;
 
 require_once dirname( __FILE__ ) . '/autoload.php';
+
+define( "LASKUHARI_FLOAT_EPSILON", 0.005 );
 
 Laskuhari_Plugin_Updater::init();
 Laskuhari_Troubleshooter::register_endpoint();
@@ -2267,6 +2271,10 @@ function laskuhari_actions() {
     if( isset( $_GET['laskuhari_action'] ) && $_GET['laskuhari_action'] === "get_amount_data" ) {
         $order = laskuhari_get_wc_order( $order_id, __FUNCTION__ );
         $data = $order ? laskuhari_get_invoice_amount( $order ) : false;
+
+        if( $data ) {
+            $data["order_total"] = NumberUtil::round( $order->get_total( "edit" ), 2 );
+        }
         ?>
         <pre><?php echo json_encode( $data, JSON_PRETTY_PRINT ); ?></pre>
         <?php
@@ -3576,6 +3584,415 @@ function laskuhari_get_invoicing_address( $order ) {
 }
 
 /**
+ * Check if two numbers have the same sign
+ *
+ * @param int|float $a
+ * @param int|float $b
+ */
+function laskuhari_is_same_sign( $a, $b ): bool {
+    return ( $a <=> 0 ) === ( $b <=> 0 );
+}
+
+/**
+ * Parse invoice rows from WC_Order
+ *
+ * @param WC_Order $order The order whose rows to convert into invoice rows
+ * @param WC_Gateway_Laskuhari $gw The Laskuhari payment gateway object
+ * @param int $row_rounding_decimals How many decimals points to round row amounts
+ * @param float $max_rounding_error How much rounding error to allow between totals
+ * @param string $send_method The invoice sending method
+ *
+ * @return array<array<string, mixed>>
+ *
+ * @throws RoundingErrorException
+ * @throws InvalidVATException
+ */
+function laskuhari_parse_invoice_rows(
+    WC_Order $order,
+    WC_Gateway_Laskuhari $gw,
+    int $row_rounding_decimals,
+    float $max_rounding_error,
+    string $send_method
+): array {
+    $coupon_codes = $order->get_coupon_codes();
+
+    // remove coupons starting with an underscore
+    $coupon_codes = array_filter( $coupon_codes, function($v) {
+        return $v[0] !== '_';
+    } );
+
+    $has_coupons = count( $coupon_codes ) > 0;
+
+    // Cart discounts by VAT rate (key is VAT rate, value is sum, incl. tax)
+    $cart_discounts = [];
+
+    $products = $order->get_items( ["line_item", "shipping", "fee"] );
+    $loppusumma = NumberUtil::round( (float) $order->get_total( "edit" ), 2 );
+    $laskettu_summa = 0;
+
+    $prices_include_tax = $order->get_meta( '_prices_include_tax', true ) == 'yes' ? true : false;
+
+    $laskutuslisa_alv = $gw->laskutuslisa_alv;
+    $laskutuslisa_veroton = $gw->veroton_laskutuslisa( $prices_include_tax, $send_method, $order->get_subtotal(), null, $order );
+    $laskutuslisa_verollinen = $gw->verollinen_laskutuslisa( $prices_include_tax, $send_method, $order->get_subtotal(), null, $order );
+
+    $add_surcharge = $laskutuslisa_veroton > 0;
+
+    $laskurivit = [];
+
+    foreach( $products as $item ) {
+        if( is_callable( [$item, "get_total"] ) ) {
+            /** @var WC_Order_Item_Product $item */
+
+            $total = (float) $item->get_total( "edit" );
+
+            /** @var WC_Order_Item $item */
+        } else {
+            Logger::enabled( 'notice' ) && Logger::log( sprintf(
+                'Laskuhari: Order item does not have a total (%s / %s), order %d',
+                get_class( $item ),
+                $item->get_name(),
+                $order->get_id()
+            ), 'notice' );
+
+            $total = 0;
+        }
+
+        if( is_callable( [$item, "get_subtotal"] ) ) {
+            /** @var WC_Order_Item_Product $item */
+
+            $subtotal = (float) $item->get_subtotal( "edit" );
+
+            /** @var WC_Order_Item $item */
+        } else {
+            Logger::enabled( 'debug' ) && Logger::log( sprintf(
+                'Laskuhari: Order item does not have a subtotal (%s / %s), order %d',
+                get_class( $item ),
+                $item->get_name(),
+                $order->get_id()
+            ), 'debug' );
+
+            $subtotal = $total;
+        }
+
+        if( is_callable( [$item, "get_taxes"] ) ) {
+            /** @var WC_Order_Item_Product | WC_Order_Item_Fee $item */
+
+            $tax_data = $item->get_taxes( "edit" );
+
+            /** @var WC_Order_Item $item */
+
+            if( isset( $tax_data['total'] ) ) {
+                $total_tax_4dp = array_sum( $tax_data['total'] );
+            } else {
+                $total_tax_4dp = 0;
+
+                Logger::enabled( 'notice' ) && Logger::log( sprintf(
+                    'Laskuhari: Order item does not have total tax (%s / %s), order %d',
+                    get_class( $item ),
+                    $item->get_name(),
+                    $order->get_id()
+                ), 'notice' );
+            }
+
+            if( isset( $tax_data['subtotal'] ) ) {
+                $subtotal_tax_4dp = array_sum( $tax_data['subtotal'] );
+            } else {
+                $subtotal_tax_4dp = $total_tax_4dp;
+
+                Logger::enabled( 'notice' ) && Logger::log( sprintf(
+                    'Laskuhari: Order item does not have subtotal tax (%s / %s), order %d',
+                    get_class( $item ),
+                    $item->get_name(),
+                    $order->get_id()
+                ), 'notice' );
+            }
+        } else {
+            Logger::enabled( 'debug' ) && Logger::log( sprintf(
+                'Laskuhari: Order item does not have taxes (%s), order %d',
+                get_class( $item ),
+                $order->get_id()
+            ), 'debug' );
+
+            $total_tax_4dp = 0;
+            $subtotal_tax_4dp = 0;
+        }
+
+        $total_tax_rounded = NumberUtil::round( $total_tax_4dp, $row_rounding_decimals );
+        $subtotal_tax_rounded = NumberUtil::round( $subtotal_tax_4dp, $row_rounding_decimals );
+
+        $quantity = $item->get_quantity();
+
+        // For orders with coupons, we will use the non-discounted
+        // price for the invoice rows, since we will add the
+        // coupons as negative discount rows in the end
+        if( $has_coupons ) {
+            $yht_verollinen = $subtotal + $subtotal_tax_rounded;
+            $yht_veroton = $subtotal;
+
+            if( $yht_veroton != 0 ) {
+                $alv = NumberUtil::round( $subtotal_tax_4dp / $yht_veroton * 100, 2 );
+            } else {
+                $alv = 0;
+            }
+        } else {
+            $yht_verollinen = $total + $total_tax_rounded;
+            $yht_veroton = $total;
+
+            if( $yht_veroton != 0 ) {
+                $alv = NumberUtil::round( $total_tax_4dp / $yht_veroton * 100, 2 );
+            } else {
+                $alv = 0;
+            }
+        }
+
+        // When ordering through the checkout, the invoicing surcharge is automatically
+        // added as a fee. We don't need to add it separately in the end.
+        if( is_a( $item, WC_Order_Item_Fee::class ) && $item->get_name() === "Laskutuslisä" ) {
+            $add_surcharge = false;
+        }
+
+        if( $has_coupons ) {
+            // Calculate discount amount for the row
+            $row_discount = $yht_verollinen - ( $total + $total_tax_rounded );
+
+            // Aggregate discounts by VAT rate
+            if( ! isset( $cart_discounts[(string)$alv] ) ) {
+                $cart_discounts[(string)$alv] = 0;
+            }
+
+            $cart_discounts[(string)$alv] += $row_discount;
+        }
+
+        if( $quantity != 0 ) {
+            $yks_verollinen = round( $yht_verollinen / $quantity, 10 );
+        } else {
+            $yks_verollinen = 0;
+        }
+
+        if( $alv != -100 ) {
+            $yks_veroton = $yks_verollinen / ( 1 + $alv / 100 );
+        } else {
+            $yks_veroton = 0;
+        }
+
+        $product_id = 0;
+        $variation_id = 0;
+        $product_sku = "";
+
+        if( is_a( $item, WC_Order_Item_Product::class ) ) {
+            $variation_id = $item->get_variation_id();
+            $product_id = $variation_id ? $variation_id : $item->get_product_id();
+
+            if( $gw->synkronoi_varastosaldot && ! laskuhari_product_synced( $product_id ) ) {
+                laskuhari_create_product( $product_id );
+            }
+
+            set_transient( "laskuhari_update_product_" . $product_id, $product_id, 4 );
+            $product = wc_get_product( $product_id );
+
+            if( is_a( $product, WC_Product::class ) ) {
+                $product_sku = laskuhari_determine_product_sku(
+                    $item->get_data(),
+                    $product_id,
+                    $product->get_sku(),
+                    $order->get_id()
+                );
+            }
+        }
+
+        $ale = 0;
+
+        if( $gw->calculate_discount_percent ) {
+            $price_with_tax = $subtotal + $subtotal_tax_rounded;
+            $price_without_tax = $subtotal;
+
+            if( $price_without_tax != 0 ) {
+                $discount_amount = $price_without_tax - $yht_veroton;
+                $discount_percent = $discount_amount / $price_without_tax * 100;
+            } else {
+                $discount_amount = 0;
+                $discount_percent = 0;
+            }
+
+            if( $discount_percent > LASKUHARI_FLOAT_EPSILON && $discount_amount > LASKUHARI_FLOAT_EPSILON ) {
+                $ale = $discount_percent;
+
+                if( $quantity != 0 ) {
+                    // Calculate price per unit so that it matches the rounded total price, tax included.
+                    // This avoids rounding differences between Laskuhari and WooCommerce.
+                    $yks_verollinen = NumberUtil::round( $price_with_tax, 2 ) / $quantity;
+                    $yks_veroton = $yks_verollinen / ( 1 + $alv / 100 );
+
+                    $ale_maara_verollinen = $yks_verollinen * ($ale / 100);
+                    $yht_verollinen = ( $yks_verollinen - $ale_maara_verollinen ) * $quantity;
+
+                    $ale_maara_veroton = $yks_veroton * ($ale / 100);
+                    $yht_veroton = ( $yks_veroton - $ale_maara_veroton ) * $quantity;
+                } else {
+                    $yks_verollinen = 0;
+                    $yks_veroton = 0;
+                }
+            }
+        }
+
+        if( $gw->show_quantity_unit ) {
+            $quantity_unit = laskuhari_determine_quantity_unit( $item->get_data(), $product_id, $order->get_id() );
+        } else {
+            $quantity_unit = "";
+        }
+
+        $product_name = apply_filters( "laskuhari_sanitize_product_name", $item->get_name(), $item->get_data() );
+
+        $laskurivit[] = laskuhari_invoice_row( "item", $item, $order->get_id(), [
+            "product_sku"   => $product_sku,
+            "product_id"    => $product_id,
+            "variation_id"  => $variation_id,
+            "nimike"        => $product_name,
+            "maara"         => $quantity,
+            "yks"           => $quantity_unit,
+            "veroton"       => $yks_veroton,
+            "alv"           => $alv,
+            "verollinen"    => $yks_verollinen,
+            "ale"           => $ale,
+            "yhtveroton"    => $yht_veroton,
+            "yhtverollinen" => $yht_verollinen
+        ] );
+
+        if( ! laskuhari_is_common_vat_rate( $alv ) ) {
+            $incorrect_vat = number_format( NumberUtil::round( $alv, 2 ), 2, "," );
+            $row_name = trim( $product_sku . " " . $product_name );
+
+            if( mb_strlen( $row_name ) > 52 ) {
+                $row_name = mb_substr( $row_name, 0, 49 ) . "...";
+            }
+
+            $row_number = count( $laskurivit );
+
+            throw new InvalidVATException(
+                sprintf( __( "Rivin %d (%s) ALV on virheellinen (%s %%). Unohditko klikata &quot;Laske uudelleen&quot; hintojen muuttamisen jälkeen?", "laskuhari" ), $row_number, esc_html( $row_name ), $incorrect_vat )
+            );
+        }
+
+        $laskettu_summa += $yht_verollinen;
+    }
+
+    // lisätään alennusrivit
+    foreach( $cart_discounts as $vat_rate => $amount_with_vat ) {
+        if( round( $amount_with_vat, 2 ) > LASKUHARI_FLOAT_EPSILON ) {
+            $discount_name = "Alennus";
+
+            $coupon_count = count( $coupon_codes );
+
+            if( $coupon_count > 0 ) {
+                if( $coupon_count > 1 ) {
+                    $discount_name = __( "Kupongit", "laskuhari" );
+                } else {
+                    $discount_name = __( "Kuponki", "laskuhari" );
+                }
+                $discount_name .= " (".implode( ", ", $coupon_codes ).")";
+            }
+
+            $discount_row = [
+                "nimike"        => $discount_name,
+                "maara"         => 1,
+                "veroton"       => $amount_with_vat / (1 + $vat_rate / 100) * -1,
+                "alv"           => $vat_rate,
+                "verollinen"    => $amount_with_vat * -1,
+                "ale"           => 0,
+                "yhtveroton"    => $amount_with_vat / (1 + $vat_rate / 100) * -1,
+                "yhtverollinen" => $amount_with_vat * -1
+            ];
+
+            $laskurivit[] = laskuhari_invoice_row( "discount", null, $order->get_id(), $discount_row );
+
+            $laskettu_summa += $amount_with_vat * -1;
+
+            if( ! laskuhari_is_common_vat_rate( $vat_rate ) ) {
+                $incorrect_vat = number_format( NumberUtil::round( $vat_rate, 2 ), 2, "," );
+
+                throw new InvalidVATException(
+                    sprintf( __( "Alennuksen ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat )
+                );
+            }
+        }
+    }
+
+    $rounding_error = $loppusumma - $laskettu_summa;
+
+    if( abs( $rounding_error ) > $max_rounding_error ) {
+        throw new RoundingErrorException( sprintf(
+            "Pyöristysvirhe liian suuri (%s - %s = %s)! Laskua ei luotu",
+            $loppusumma,
+            $laskettu_summa,
+            round( $rounding_error, 2 )
+        ) );
+    }
+
+    if( abs( $rounding_error ) > LASKUHARI_FLOAT_EPSILON ) {
+        Logger::enabled( "notice" ) && Logger::log( sprintf(
+            "Laskuhari: Adding rounding for order %d (%.2f / %.2f)",
+            $order->get_id(),
+            $loppusumma,
+            $laskettu_summa
+        ), "notice" );
+
+        $rounding_base = 0;
+
+        foreach( $laskurivit as $laskurivi ) {
+            if( laskuhari_is_same_sign( $loppusumma, $laskurivi["yhtverollinen"] ) ) {
+                $rounding_base += $laskurivi["yhtverollinen"];
+            }
+        }
+
+        if( $rounding_base == 0 ) {
+            throw new RoundingErrorException( sprintf(
+                "Pyöristysvirhettä ei pystytty korjaamaan (%s - %s = %s)! Laskua ei luotu",
+                $loppusumma,
+                $laskettu_summa,
+                round( $rounding_error, 2 )
+            ) );
+        }
+
+        $rounding_percent = $rounding_error / $rounding_base;
+
+        foreach( $laskurivit as &$laskurivi ) {
+            if( laskuhari_is_same_sign( $loppusumma, $laskurivi["yhtverollinen"] ) ) {
+                $laskurivi["veroton"] += $laskurivi["veroton"] * $rounding_percent;
+                $laskurivi["verollinen"] += $laskurivi["verollinen"] * $rounding_percent;
+                $laskurivi["yhtveroton"] += $laskurivi["yhtveroton"] * $rounding_percent;
+                $laskurivi["yhtverollinen"] += $laskurivi["yhtverollinen"] * $rounding_percent;
+            }
+        }
+    }
+
+    // Add an invoice surcharge row if needed. Don't add an invoicing surcharge
+    // if the order is paid by another method and the invoice is only a receipt
+    if( $add_surcharge && ! laskuhari_order_is_paid_by_other_method( $order ) ) {
+        $laskurivit[] = laskuhari_invoice_row( "invoicing_fee", null, $order->get_id(), [
+            "nimike"        => "Laskutuslisä",
+            "maara"         => 1,
+            "veroton"       => $laskutuslisa_veroton,
+            "alv"           => $laskutuslisa_alv,
+            "verollinen"    => $laskutuslisa_verollinen,
+            "ale"           => 0,
+            "yhtveroton"    => $laskutuslisa_veroton,
+            "yhtverollinen" => $laskutuslisa_verollinen
+        ] );
+
+        if( ! laskuhari_is_common_vat_rate( $laskutuslisa_alv ) ) {
+            $incorrect_vat = number_format( NumberUtil::round( $laskutuslisa_alv, 2 ), 2, "," );
+
+            throw new InvalidVATException(
+                sprintf( __( "Laskutuslisän ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat )
+            );
+        }
+    }
+
+    return $laskurivit;
+}
+
+/**
  * Process Laskuhari invoice creation / sending
  *
  * NOTE: Reload `WC_Order` after use
@@ -3666,18 +4083,10 @@ function laskuhari_process_action(
         ), 'debug' );
     }
 
-    $prices_include_tax = $order->get_meta( '_prices_include_tax', true ) == 'yes' ? true : false;
-
     $send_method = laskuhari_get_order_send_method( $order );
 
     // laskunlähetyksen asetukset
-    $info = $laskuhari_gateway_object;
-    $laskuhari_uid           = $info->uid;
-    $laskutuslisa_alv        = $info->laskutuslisa_alv;
-    $laskutuslisa_veroton    = $info->veroton_laskutuslisa( $prices_include_tax, $send_method, $order->get_subtotal(), null, $order );
-    $laskutuslisa_verollinen = $info->verollinen_laskutuslisa( $prices_include_tax, $send_method, $order->get_subtotal(), null, $order );
-
-    $add_surcharge = $laskutuslisa_veroton > 0;
+    $laskuhari_uid = $laskuhari_gateway_object->uid;
 
     if( ! $laskuhari_uid ) {
         Logger::enabled( 'error' ) && Logger::log( sprintf(
@@ -3789,365 +4198,64 @@ function laskuhari_process_action(
         ];
     }
 
-    $coupon_codes = $order->get_coupon_codes();
+    $decimals = null;
+    $max_rounding_error = null;
 
-    // remove coupons starting with an underscore
-    $coupon_codes = array_filter( $coupon_codes, function($v) {
-        return $v[0] !== '_';
-    } );
+    try {
+        $try_rounding = [
+            [2, LASKUHARI_FLOAT_EPSILON],
+            [4, LASKUHARI_FLOAT_EPSILON],
+            [2, 0.05],
+            [4, 0.05],
+        ];
 
-    $has_coupons = count( $coupon_codes ) > 0;
+        $error = null;
 
-    // Cart discounts by VAT rate (key is VAT rate, value is sum, incl. tax)
-    $cart_discounts = [];
+        foreach( $try_rounding as $rounding ) {
+            try {
+                $decimals = $rounding[0];
+                $max_rounding_error = $rounding[1];
 
-    $products = $order->get_items( ["line_item", "shipping", "fee"] );
-    $loppusumma = (float) $order->get_total( "edit" );
-    $laskettu_summa = 0;
-
-    $laskurivit = [];
-
-    foreach( $products as $item ) {
-        if( is_callable( [$item, "get_total"] ) ) {
-            /** @var WC_Order_Item_Product $item */
-
-            $total = (float) $item->get_total( "edit" );
-
-            /** @var WC_Order_Item $item */
-        } else {
-            Logger::enabled( 'notice' ) && Logger::log( sprintf(
-                'Laskuhari: Order item does not have a total (%s / %s), order %d',
-                get_class( $item ),
-                $item->get_name(),
-                $order->get_id()
-            ), 'notice' );
-
-            $total = 0;
-        }
-
-        if( is_callable( [$item, "get_subtotal"] ) ) {
-            /** @var WC_Order_Item_Product $item */
-
-            $subtotal = (float) $item->get_subtotal( "edit" );
-
-            /** @var WC_Order_Item $item */
-        } else {
-            Logger::enabled( 'debug' ) && Logger::log( sprintf(
-                'Laskuhari: Order item does not have a subtotal (%s / %s), order %d',
-                get_class( $item ),
-                $item->get_name(),
-                $order->get_id()
-            ), 'debug' );
-
-            $subtotal = $total;
-        }
-
-        if( is_callable( [$item, "get_taxes"] ) ) {
-            /** @var WC_Order_Item_Product | WC_Order_Item_Fee $item */
-
-            $tax_data = $item->get_taxes( "edit" );
-
-            /** @var WC_Order_Item $item */
-
-            if( isset( $tax_data['total'] ) ) {
-                $total_tax_4dp = array_sum( $tax_data['total'] );
-            } else {
-                $total_tax_4dp = 0;
-
-                Logger::enabled( 'notice' ) && Logger::log( sprintf(
-                    'Laskuhari: Order item does not have total tax (%s / %s), order %d',
-                    get_class( $item ),
-                    $item->get_name(),
-                    $order->get_id()
-                ), 'notice' );
-            }
-
-            if( isset( $tax_data['subtotal'] ) ) {
-                $subtotal_tax_4dp = array_sum( $tax_data['subtotal'] );
-            } else {
-                $subtotal_tax_4dp = $total_tax_4dp;
-
-                Logger::enabled( 'notice' ) && Logger::log( sprintf(
-                    'Laskuhari: Order item does not have subtotal tax (%s / %s), order %d',
-                    get_class( $item ),
-                    $item->get_name(),
-                    $order->get_id()
-                ), 'notice' );
-            }
-        } else {
-            Logger::enabled( 'debug' ) && Logger::log( sprintf(
-                'Laskuhari: Order item does not have taxes (%s), order %d',
-                get_class( $item ),
-                $order->get_id()
-            ), 'debug' );
-
-            $total_tax_4dp = 0;
-            $subtotal_tax_4dp = 0;
-        }
-
-        $quantity = $item->get_quantity();
-
-        // For orders with coupons, we will use the non-discounted
-        // price for the invoice rows, since we will add the
-        // coupons as negative discount rows in the end
-        if( $has_coupons ) {
-            $yht_verollinen = $subtotal + $subtotal_tax_4dp;
-            $yht_veroton = $subtotal;
-
-            if( $yht_veroton != 0 ) {
-                $alv = NumberUtil::round( $subtotal_tax_4dp / $yht_veroton * 100, 2 );
-            } else {
-                $alv = 0;
-            }
-        } else {
-            $yht_verollinen = $total + $total_tax_4dp;
-            $yht_veroton = $total;
-
-            if( $yht_veroton != 0 ) {
-                $alv = NumberUtil::round( $total_tax_4dp / $yht_veroton * 100, 2 );
-            } else {
-                $alv = 0;
-            }
-        }
-
-        // When ordering through the checkout, the invoicing surcharge is automatically
-        // added as a fee. We don't need to add it separately in the end.
-        if( is_a( $item, WC_Order_Item_Fee::class ) && $item->get_name() === "Laskutuslisä" ) {
-            $add_surcharge = false;
-        }
-
-        if( $has_coupons ) {
-            // Calculate discount amount for the row
-            $row_discount = $yht_verollinen - ( $total + $total_tax_4dp );
-
-            // Aggregate discounts by VAT rate
-            if( ! isset( $cart_discounts[(string)$alv] ) ) {
-                $cart_discounts[(string)$alv] = 0;
-            }
-
-            $cart_discounts[(string)$alv] += $row_discount;
-        }
-
-        if( $quantity != 0 ) {
-            $yks_verollinen = round( $yht_verollinen / $quantity, 10 );
-        } else {
-            $yks_verollinen = 0;
-        }
-
-        if( $alv != -100 ) {
-            $yks_veroton = $yks_verollinen / ( 1 + $alv / 100 );
-        } else {
-            $yks_veroton = 0;
-        }
-
-        $product_id = 0;
-        $variation_id = 0;
-        $product_sku = "";
-
-        if( is_a( $item, WC_Order_Item_Product::class ) ) {
-            $variation_id = $item->get_variation_id();
-            $product_id = $variation_id ? $variation_id : $item->get_product_id();
-
-            if( $laskuhari_gateway_object->synkronoi_varastosaldot && ! laskuhari_product_synced( $product_id ) ) {
-                laskuhari_create_product( $product_id );
-            }
-
-            set_transient( "laskuhari_update_product_" . $product_id, $product_id, 4 );
-            $product = wc_get_product( $product_id );
-
-            if( is_a( $product, WC_Product::class ) ) {
-                $product_sku = laskuhari_determine_product_sku(
-                    $item->get_data(),
-                    $product_id,
-                    $product->get_sku(),
-                    $order->get_id()
+                $payload["laskurivit"] = laskuhari_parse_invoice_rows(
+                    $order,
+                    $laskuhari_gateway_object,
+                    $decimals,
+                    $max_rounding_error,
+                    $send_method
                 );
+
+                $error = null;
+
+                break;
+            } catch( RoundingErrorException $e ) {
+                $error = $e;
             }
         }
 
-        $ale = 0;
-
-        if( $laskuhari_gateway_object->calculate_discount_percent ) {
-            $price_with_tax = $subtotal + $subtotal_tax_4dp;
-            $price_without_tax = $subtotal;
-
-            if( $price_without_tax != 0 ) {
-                $discount_amount = $price_without_tax - $yht_veroton;
-                $discount_percent = $discount_amount / $price_without_tax * 100;
-            } else {
-                $discount_amount = 0;
-                $discount_percent = 0;
-            }
-
-            if( $discount_percent > 0.009 && $discount_amount > 0.009 ) {
-                $ale = $discount_percent;
-
-                if( $quantity != 0 ) {
-                    // Calculate price per unit so that it matches the rounded total price, tax included.
-                    // This avoids rounding differences between Laskuhari and WooCommerce.
-                    $yks_verollinen = NumberUtil::round( $price_with_tax, 2 ) / $quantity;
-                    $yks_veroton = $yks_verollinen / ( 1 + $alv / 100 );
-
-                    $ale_maara_verollinen = $yks_verollinen * ($ale / 100);
-                    $yht_verollinen = ( $yks_verollinen - $ale_maara_verollinen ) * $quantity;
-
-                    $ale_maara_veroton = $yks_veroton * ($ale / 100);
-                    $yht_veroton = ( $yks_veroton - $ale_maara_veroton ) * $quantity;
-                } else {
-                    $yks_verollinen = 0;
-                    $yks_veroton = 0;
-                }
-            }
+        if( $error ) {
+            throw $error;
+        }
+    } catch( RoundingErrorException|InvalidVATException $e ) {
+        if( function_exists( "wc_add_notice" ) ) {
+            wc_add_notice( __( "Laskun automaattinen lähetys epäonnistui. Lähetämme laskun manuaalisesti.", "laskuhari" ), "notice" );
         }
 
-        if( $laskuhari_gateway_object->show_quantity_unit ) {
-            $quantity_unit = laskuhari_determine_quantity_unit( $item->get_data(), $product_id, $order->get_id() );
-        } else {
-            $quantity_unit = "";
-        }
-
-        $product_name = apply_filters( "laskuhari_sanitize_product_name", $item->get_name(), $item->get_data() );
-
-        $laskurivit[] = laskuhari_invoice_row( "item", $item, $order->get_id(), [
-            "product_sku"   => $product_sku,
-            "product_id"    => $product_id,
-            "variation_id"  => $variation_id,
-            "nimike"        => $product_name,
-            "maara"         => $quantity,
-            "yks"           => $quantity_unit,
-            "veroton"       => $yks_veroton,
-            "alv"           => $alv,
-            "verollinen"    => $yks_verollinen,
-            "ale"           => $ale,
-            "yhtveroton"    => $yht_veroton,
-            "yhtverollinen" => $yht_verollinen
-        ] );
-
-        if( ! laskuhari_is_common_vat_rate( $alv ) ) {
-            $incorrect_vat = number_format( NumberUtil::round( $alv, 2 ), 2, "," );
-            $row_name = trim( $product_sku . " " . $product_name );
-
-            if( mb_strlen( $row_name ) > 52 ) {
-                $row_name = mb_substr( $row_name, 0, 49 ) . "...";
-            }
-
-            $row_number = count( $laskurivit );
-
-            return array(
-                "notice" => urlencode( sprintf( __( "Rivin %d (%s) ALV on virheellinen (%s %%). Unohditko klikata &quot;Laske uudelleen&quot; hintojen muuttamisen jälkeen?", "laskuhari" ), $row_number, esc_html( $row_name ), $incorrect_vat ) )
-            );
-        }
-
-        $laskettu_summa += $yht_verollinen;
-    }
-
-    // lisätään alennusrivit
-    foreach( $cart_discounts as $vat_rate => $amount_with_vat ) {
-        if( round( $amount_with_vat, 2 ) > 0 ) {
-            $discount_name = "Alennus";
-
-            $coupon_count = count( $coupon_codes );
-
-            if( $coupon_count > 0 ) {
-                if( $coupon_count > 1 ) {
-                    $discount_name = __( "Kupongit", "laskuhari" );
-                } else {
-                    $discount_name = __( "Kuponki", "laskuhari" );
-                }
-                $discount_name .= " (".implode( ", ", $coupon_codes ).")";
-            }
-
-            $discount_row = [
-                "nimike"        => $discount_name,
-                "maara"         => 1,
-                "veroton"       => $amount_with_vat / (1 + $vat_rate / 100) * -1,
-                "alv"           => $vat_rate,
-                "verollinen"    => $amount_with_vat * -1,
-                "ale"           => 0,
-                "yhtveroton"    => $amount_with_vat / (1 + $vat_rate / 100) * -1,
-                "yhtverollinen" => $amount_with_vat * -1
-            ];
-
-            $laskurivit[] = laskuhari_invoice_row( "discount", null, $order->get_id(), $discount_row );
-
-            $laskettu_summa += $amount_with_vat * -1;
-
-            if( ! laskuhari_is_common_vat_rate( $vat_rate ) ) {
-                $incorrect_vat = number_format( NumberUtil::round( $vat_rate, 2 ), 2, "," );
-
-                return array(
-                    "notice" => urlencode( sprintf( __( "Alennuksen ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat ) )
-                );
-            }
-        }
-    }
-
-    // Add an invoice surcharge row if needed. Don't add an invoicing surcharge
-    // if the order is paid by another method and the invoice is only a receipt
-    if( $add_surcharge && ! laskuhari_order_is_paid_by_other_method( $order ) ) {
-        $laskurivit[] = laskuhari_invoice_row( "invoicing_fee", null, $order->get_id(), [
-            "nimike"        => "Laskutuslisä",
-            "maara"         => 1,
-            "veroton"       => $laskutuslisa_veroton,
-            "alv"           => $laskutuslisa_alv,
-            "verollinen"    => $laskutuslisa_verollinen,
-            "ale"           => 0,
-            "yhtveroton"    => $laskutuslisa_veroton,
-            "yhtverollinen" => $laskutuslisa_verollinen
-        ] );
-
-        if( ! laskuhari_is_common_vat_rate( $laskutuslisa_alv ) ) {
-            $incorrect_vat = number_format( NumberUtil::round( $laskutuslisa_alv, 2 ), 2, "," );
-
-            return array(
-                "notice" => urlencode( sprintf( __( "Laskutuslisän ALV on virheellinen (%s %%)", "laskuhari" ), $incorrect_vat ) )
-            );
-        }
-    }
-
-    if( abs( $loppusumma-$laskettu_summa ) > 0.05 ) {
-        $error_notice = 'Pyöristysvirhe liian suuri ('.$loppusumma.' - '.$laskettu_summa.' = ' . round( $loppusumma-$laskettu_summa, 2 ) . ')! Laskua ei luotu';
-        $order->add_order_note( $error_notice );
-        if( function_exists( 'wc_add_notice' ) ) {
-            wc_add_notice( 'Laskun automaattinen lähetys epäonnistui. Lähetämme laskun manuaalisesti.', 'notice' );
-        }
-
-        Logger::enabled( 'error' ) && Logger::log( sprintf(
-            'Laskuhari: Rounding amount too large for order %d',
-            $order->get_id()
-        ), 'error' );
+        $order->add_order_note( $e->getMessage() );
 
         \delete_transient( $transient_name );
 
-        return array(
-            "notice" => urlencode( $error_notice )
-        );
+        return [
+            "notice" => urlencode( $e->getMessage() ),
+        ];
     }
 
-    if( round( $loppusumma, 2 ) != round( $laskettu_summa, 2 ) ) {
-        Logger::enabled( 'notice' ) && Logger::log( sprintf(
-            'Laskuhari: Adding rounding row for order %d (%.2f / %.2f)',
-            $order->get_id(),
-            $loppusumma,
-            $laskettu_summa
-        ), 'notice' );
-
-        $laskurivit[] = laskuhari_invoice_row( "rounding", null, $order->get_id(), [
-            "nimike"        => "Pyöristys",
-            "maara"         => 1,
-            "veroton"       => ($loppusumma-$laskettu_summa),
-            "alv"           => 0,
-            "verollinen"    => ($loppusumma-$laskettu_summa),
-            "ale"           => 0,
-            "yhtveroton"    => ($loppusumma-$laskettu_summa),
-            "yhtverollinen" => ($loppusumma-$laskettu_summa)
-        ]);
-    }
-
-    $payload['laskurivit'] = $laskurivit;
     $payload['wc_api_version'] = 3;
     $payload['wc_plugin_version'] = laskuhari_plugin_version();
     $payload['php_version'] = phpversion();
+    $payload['rounding'] = [
+        'decimals' => $decimals,
+        'max_rounding_error' => $max_rounding_error,
+    ];
 
     $api_url = "https://" . laskuhari_domain() . "/rest-api/lasku/uusi";
     $api_url = apply_filters( "laskuhari_create_invoice_api_url", $api_url, $order->get_id() );
