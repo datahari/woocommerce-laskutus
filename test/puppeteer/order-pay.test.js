@@ -60,8 +60,8 @@ test("order-pay", async () => {
     await page.waitForSelector( "label[for=order_status] a" );
     await page.click( "label[for=order_status] a" );
 
-    // wait for page to load
-    await page.waitForSelector( "#laskuhari-laskutustapa" );
+    // select Laskuhari as payment method
+    await functions.select_laskuhari_payment_method( page );
 
     // select einvoice method
     await page.select( "#laskuhari-laskutustapa", "verkkolasku" );

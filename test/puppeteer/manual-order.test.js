@@ -90,10 +90,7 @@ test("manual-order", async () => {
     await functions.sleep( 1000 );
 
     // select email invoice method
-    await page.evaluate( function() {
-        let $ = jQuery;
-        $("#laskuhari-laskutustapa").val("email").change();
-    } );
+    await page.select( "#laskuhari-laskutustapa", "email" );
     await functions.sleep( 1000 );
 
     // input email address

@@ -223,7 +223,10 @@ exports.paytrail_select_payment_method_in_external_window = async function( page
 exports.wait_for_loading = async function( page ) {
     await exports.sleep( 500 );
     await page.waitForFunction( function() {
-        return !jQuery( ".blockOverlay" ).is( ":visible" ) && !jQuery(":animated").length;
+        return typeof jQuery === "undefined" || (
+            !jQuery( ".blockOverlay" ).is( ":visible" ) &&
+            !jQuery(":animated").length
+        );
     } );
     await exports.sleep( 500 );
 }

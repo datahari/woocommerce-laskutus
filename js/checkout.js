@@ -25,7 +25,7 @@ let laskuhari_viime_laskutustapa = "";
     }
 
     function laskuhari_einvoice_operator_field() {
-        const selector = "[data-id='laskuhari-verkkolaskuosoite'], .woocommerce-checkout :input[name*='" + laskuhariCheckout.einvoice_operator_fields.join("'], .woocommerce-checkout :input[name*='")+"']";
+        const selector = "[data-id='laskuhari-valittaja'], .woocommerce-checkout :input[name*='" + laskuhariCheckout.einvoice_operator_fields.join("'], .woocommerce-checkout :input[name*='")+"']";
         return $(selector).first();
     }
 
@@ -34,18 +34,14 @@ let laskuhari_viime_laskutustapa = "";
 
         if( laskutustapa == "verkkolasku" ) {
             $("#laskuhari-verkkolasku-tiedot").show();
-            $(".verkkolasku-pakollinen").attr("required", true);
         } else {
             $("#laskuhari-verkkolasku-tiedot").hide();
-            $(".verkkolasku-pakollinen").attr("required", false);
         }
 
         if( laskutustapa == "email" ) {
             $("#laskuhari-sahkoposti-tiedot").show();
-            $("[data-id='laskuhari-email']").attr("required", true);
         } else {
             $("#laskuhari-sahkoposti-tiedot").hide();
-            $("[data-id='laskuhari-email']").attr("required", false);
         }
 
         if( laskutustapa == "kirje" ) {
@@ -121,13 +117,10 @@ let laskuhari_viime_laskutustapa = "";
     }
 
     $(document).ready(function() {
-        $("body").on("keyup change", function( e ) {
+        $("body").on("input", function( e ) {
             const target = $(e.target);
 
-            if(
-                target.closest(".verkkolasku-pakollinen").length ||
-                target.closest(".woocommerce-checkout").length
-            ) {
+            if( target.closest(".woocommerce-checkout").length ) {
                 laskuhari_tarkista_laskutustapa();
             }
 
