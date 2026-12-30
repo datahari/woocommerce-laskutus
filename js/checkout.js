@@ -25,7 +25,7 @@ let laskuhari_viime_laskutustapa = "";
     }
 
     function laskuhari_einvoice_operator_field() {
-        const selector = "[data-id='laskuhari-verkkolaskuosoite'], .woocommerce-checkout :input[name*='" + laskuhariCheckout.einvoice_operator_fields.join("'], .woocommerce-checkout :input[name*='")+"']";
+        const selector = "[data-id='laskuhari-valittaja'], .woocommerce-checkout :input[name*='" + laskuhariCheckout.einvoice_operator_fields.join("'], .woocommerce-checkout :input[name*='")+"']";
         return $(selector).first();
     }
 
