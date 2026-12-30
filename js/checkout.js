@@ -120,10 +120,7 @@ let laskuhari_viime_laskutustapa = "";
         $("body").on("input", function( e ) {
             const target = $(e.target);
 
-            if(
-                target.closest(".verkkolasku-pakollinen").length ||
-                target.closest(".woocommerce-checkout").length
-            ) {
+            if( target.closest(".woocommerce-checkout").length ) {
                 laskuhari_tarkista_laskutustapa();
             }
 

@@ -650,7 +650,7 @@ class WC_Gateway_Laskuhari extends WC_Payment_Gateway {
                     ?>
                     <div id="laskuhari-ytunnus-field">
                         <label class="laskuhari-caption" for="<?php echo esc_attr( $prefix . "laskuhari-ytunnus" ); ?>"><?php echo __( 'Y-tunnus', 'laskuhari' ); ?>:</label>
-                        <input type="text" class="verkkolasku-pakollinen" value="<?php echo esc_attr( $ytunnus ); ?>" id="<?php echo esc_attr( $prefix . "laskuhari-ytunnus" ); ?>" data-id="laskuhari-ytunnus" name="laskuhari-ytunnus" /><br />
+                        <input type="text" value="<?php echo esc_attr( $ytunnus ); ?>" id="<?php echo esc_attr( $prefix . "laskuhari-ytunnus" ); ?>" data-id="laskuhari-ytunnus" name="laskuhari-ytunnus" /><br />
                         </div>
                     <?php
                 }
