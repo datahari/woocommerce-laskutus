@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed admin order edit form becoming unsubmittable when invoicing details are not filled in
 - Fixed empty einvoice operator field detection at legacy checkout
+- Fixed order-pay test so it selects Laskuhari as the payment method if another one is pre-selected
 
 ## [1.20.0] 2026-12-18
 
