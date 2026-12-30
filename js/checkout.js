@@ -34,18 +34,14 @@ let laskuhari_viime_laskutustapa = "";
 
         if( laskutustapa == "verkkolasku" ) {
             $("#laskuhari-verkkolasku-tiedot").show();
-            $(".verkkolasku-pakollinen").attr("required", true);
         } else {
             $("#laskuhari-verkkolasku-tiedot").hide();
-            $(".verkkolasku-pakollinen").attr("required", false);
         }
 
         if( laskutustapa == "email" ) {
             $("#laskuhari-sahkoposti-tiedot").show();
-            $("[data-id='laskuhari-email']").attr("required", true);
         } else {
             $("#laskuhari-sahkoposti-tiedot").hide();
-            $("[data-id='laskuhari-email']").attr("required", false);
         }
 
         if( laskutustapa == "kirje" ) {
