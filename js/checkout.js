@@ -117,7 +117,7 @@ let laskuhari_viime_laskutustapa = "";
     }
 
     $(document).ready(function() {
-        $("body").on("keyup change", function( e ) {
+        $("body").on("input", function( e ) {
             const target = $(e.target);
 
             if(
